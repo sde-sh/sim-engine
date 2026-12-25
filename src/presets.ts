@@ -1,0 +1,523 @@
+import type { PresetId, SimConfig, SimPreset, UnitCostSpec } from "./types.js";
+
+export const SIM_LIMITS = {
+  seed: { min: 1, max: 999_999, default: 42 },
+  appServers: { min: 1, max: 24 },
+  cacheNodes: { min: 1, max: 8 },
+  cacheTtlSec: { min: 5, max: 3600 },
+  cacheBaseHitRate: { min: 0.5, max: 0.98 },
+  hotKeySkew: { min: 0, max: 1 },
+  primaryDbCapacityRps: { min: 2000, max: 25_000 },
+  dbConnPool: { min: 50, max: 1000 },
+  readReplicas: { min: 0, max: 8 },
+  queueWorkers: { min: 1, max: 24 },
+  rateLimitRps: { min: 1000, max: 60_000 },
+  incomingRps: { min: 500, max: 50_000 },
+  readRatio: { min: 0, max: 100 },
+  spikeMultiplier: { min: 1, max: 4 },
+  networkLatencyMs: { min: 1, max: 150 },
+  dbSlowdownMultiplier: { min: 1, max: 8 },
+} as const;
+
+export const UNIT_COSTS: UnitCostSpec[] = [
+  {
+    component: "Load Balancer (L4 / L7)",
+    unit: "per cluster",
+    monthlyUsd: 95,
+    notes: "L4 NLB = $45/mo · L7 ALB/Envoy with routing & telemetry = $95/mo.",
+  },
+  {
+    component: "App Server Instance",
+    unit: "per instance (4 vCPU / 8 GB)",
+    monthlyUsd: 140,
+    notes: "Nominal ~2,200 stateless RPS ceiling per instance before CPU queuing.",
+  },
+  {
+    component: "Redis / Valkey Cache Node",
+    unit: "per shard node (r6g.large equiv)",
+    monthlyUsd: 180,
+    notes: "Nominal 35,000 RPS/node; Zipfian hot-key skew reduces multi-node scaling.",
+  },
+  {
+    component: "Primary Database",
+    unit: "scaled by capacity tier",
+    monthlyUsd: 600,
+    notes: "$180 base + $70 per 1,000 RPS nominal capacity (e.g. 6k RPS = $600/mo, 15k = $1,230/mo).",
+  },
+  {
+    component: "Read Replica",
+    unit: "per replica (5k RPS nominal)",
+    monthlyUsd: 380,
+    notes: "Offloads cache-miss read traffic from Primary DB; writes still hit Primary.",
+  },
+  {
+    component: "Message Queue + Workers",
+    unit: "$120 broker + $95/worker",
+    monthlyUsd: 215,
+    notes: "Decouples async writes; each consumer drains up to ~1,400 writes/sec.",
+  },
+  {
+    component: "Edge Rate Limiter / Circuit Breaker",
+    unit: "per edge policy",
+    monthlyUsd: 75,
+    notes: "Sheds excess arrivals as fast 429s at the edge before saturating App/DB.",
+  },
+];
+
+export const MODEL_ASSUMPTIONS: string[] = [
+  "Deterministic Educational Queuing Model: Uses a discrete 1-second tick loop with a seeded mulberry32 PRNG (±1.5% repeatable sampling variance) and bounded M/M/1-inspired queuing delay curves—not a cloud benchmark.",
+  "Connection Pool Saturation via Little's Law (L = λ × W): Active DB connections scale with query rate multiplied by query latency, demonstrating why a 5× DB slowdown exhausts pools and triggers cascading retry storms.",
+  "Hot-Key Skew & Stampede Physics: Zipfian hot-key skew concentrates read traffic onto a single cache shard; killing a cache under high skew adds a thundering-herd amplification factor to Primary DB read misses.",
+  "Explicit Omissions: Omits TCP kernel buffer tuning, Linux epoll wakeups, JVM/Go GC stop-the-world pauses, Postgres WAL/vacuum/page-cache warmup, multi-AZ BGP jitter, and data-transfer egress fees.",
+];
+
+export const SIM_PRESETS: Record<PresetId, SimPreset> = {
+  "api-20k": {
+    id: "api-20k",
+    title: "20k RPS API Scaling",
+    shortTitle: "20k RPS API Scaling",
+    category: "scaling",
+    badge: "SCALING LAB",
+    incidentBrief:
+      "Your read-heavy REST API jumped to 20,000 RPS—Primary Postgres is pegged at 100% and p99 latency has breached 1.5s.",
+    fixHint:
+      "Enable Redis Cache (2–3 nodes), scale App Servers to 10+, and add 1–2 Read Replicas to bring DB load below 80%.",
+    config: {
+      presetId: "api-20k",
+      seed: 42,
+      topology: {
+        lbMode: "l7",
+        appServers: 6,
+        cacheEnabled: false,
+        cacheNodes: 2,
+        cacheTtlSec: 300,
+        cacheBaseHitRate: 0.9,
+        hotKeySkew: 0.2,
+        primaryDbCapacityRps: 6000,
+        dbConnPool: 250,
+        readReplicas: 0,
+        queueEnabled: false,
+        queueWorkers: 4,
+        rateLimiterEnabled: false,
+        rateLimitRps: 25_000,
+      },
+      workload: {
+        incomingRps: 20_000,
+        readRatio: 85,
+        spikeMultiplier: 1,
+        networkLatencyMs: 18,
+      },
+      faults: {
+        cacheKilled: false,
+        primaryDbKilled: false,
+        replicaKilled: false,
+        dbSlowdownMultiplier: 1,
+        retryStormEnabled: false,
+      },
+    },
+    slos: [
+      {
+        id: "avail",
+        label: "Availability ≥ 99.5%",
+        metric: "availabilityPct",
+        operator: ">=",
+        threshold: 99.5,
+        unit: "%",
+      },
+      {
+        id: "p99",
+        label: "p99 Latency < 150ms",
+        metric: "p99Ms",
+        operator: "<",
+        threshold: 150,
+        unit: "ms",
+      },
+      {
+        id: "db",
+        label: "DB Load < 80%",
+        metric: "dbLoadPct",
+        operator: "<",
+        threshold: 80,
+        unit: "%",
+      },
+    ],
+  },
+
+  "cache-stampede": {
+    id: "cache-stampede",
+    title: "Postmortem Replay: Flash Sale Cache Stampede",
+    shortTitle: "Postmortem: Cache Stampede",
+    category: "postmortem",
+    badge: "POSTMORTEM REPLAY",
+    incidentBrief:
+      "A flash-sale traffic burst hit a hot product key just as Redis crashed—27k RPS of uncached stampede reads are crushing Primary DB.",
+    fixHint:
+      "Restart the Cache cluster, scale cache nodes (3–4), raise TTL to curb re-expirations, and add a Read Replica for miss headroom.",
+    config: {
+      presetId: "cache-stampede",
+      seed: 108,
+      topology: {
+        lbMode: "l7",
+        appServers: 16,
+        cacheEnabled: true,
+        cacheNodes: 3,
+        cacheTtlSec: 30,
+        cacheBaseHitRate: 0.93,
+        hotKeySkew: 0.8,
+        primaryDbCapacityRps: 8000,
+        dbConnPool: 300,
+        readReplicas: 1,
+        queueEnabled: false,
+        queueWorkers: 4,
+        rateLimiterEnabled: false,
+        rateLimitRps: 24_000,
+      },
+      workload: {
+        incomingRps: 18_000,
+        readRatio: 92,
+        spikeMultiplier: 1.5,
+        networkLatencyMs: 20,
+      },
+      faults: {
+        cacheKilled: true,
+        primaryDbKilled: false,
+        replicaKilled: false,
+        dbSlowdownMultiplier: 1,
+        retryStormEnabled: false,
+      },
+    },
+    slos: [
+      {
+        id: "avail",
+        label: "Availability ≥ 99.0%",
+        metric: "availabilityPct",
+        operator: ">=",
+        threshold: 99.0,
+        unit: "%",
+      },
+      {
+        id: "p99",
+        label: "p99 Latency < 200ms",
+        metric: "p99Ms",
+        operator: "<",
+        threshold: 200,
+        unit: "ms",
+      },
+      {
+        id: "db",
+        label: "DB Load < 85%",
+        metric: "dbLoadPct",
+        operator: "<",
+        threshold: 85,
+        unit: "%",
+      },
+    ],
+  },
+
+  "retry-storm": {
+    id: "retry-storm",
+    title: "Postmortem Replay: DB Slowdown & Cascading Retry Storm",
+    shortTitle: "Postmortem: Retry Storm",
+    category: "postmortem",
+    badge: "POSTMORTEM REPLAY",
+    incidentBrief:
+      "An unindexed migration triggered a 5× DB slowdown—client retries without backoff are amplifying internal traffic and exhausting the connection pool.",
+    fixHint:
+      "Kill the Retry Storm (enable exponential backoff/circuit breaker), engage async Queue or Rate Limiter, add Read Replicas, or mitigate DB slowdown.",
+    config: {
+      presetId: "retry-storm",
+      seed: 404,
+      topology: {
+        lbMode: "l7",
+        appServers: 8,
+        cacheEnabled: true,
+        cacheNodes: 2,
+        cacheTtlSec: 120,
+        cacheBaseHitRate: 0.8,
+        hotKeySkew: 0.25,
+        primaryDbCapacityRps: 8000,
+        dbConnPool: 160,
+        readReplicas: 1,
+        queueEnabled: false,
+        queueWorkers: 4,
+        rateLimiterEnabled: false,
+        rateLimitRps: 11_000,
+      },
+      workload: {
+        incomingRps: 12_000,
+        readRatio: 70,
+        spikeMultiplier: 1,
+        networkLatencyMs: 22,
+      },
+      faults: {
+        cacheKilled: false,
+        primaryDbKilled: false,
+        replicaKilled: false,
+        dbSlowdownMultiplier: 5,
+        retryStormEnabled: true,
+      },
+    },
+    slos: [
+      {
+        id: "avail",
+        label: "Availability ≥ 95.0%",
+        metric: "availabilityPct",
+        operator: ">=",
+        threshold: 95.0,
+        unit: "%",
+      },
+      {
+        id: "p99",
+        label: "p99 Latency < 300ms",
+        metric: "p99Ms",
+        operator: "<",
+        threshold: 300,
+        unit: "ms",
+      },
+      {
+        id: "conn",
+        label: "DB Conn Pool < 85%",
+        metric: "dbConnPoolPct",
+        operator: "<",
+        threshold: 85,
+        unit: "%",
+      },
+    ],
+  },
+
+  "queue-backlog": {
+    id: "queue-backlog",
+    title: "Async Queue Backlog & Noisy-Tenant Spike",
+    shortTitle: "Queue Backlog & Spike",
+    category: "scaling",
+    badge: "BACKPRESSURE LAB",
+    incidentBrief:
+      "A noisy tenant is blasting a 2× write-heavy spike (12k writes/sec) while only 2 consumers drain the queue—backlog & lag are climbing every second.",
+    fixHint:
+      "Scale Consumer Workers to 10–14 to drain the backlog cleanly, or cap the noisy tenant with the Edge Rate Limiter to protect downstream DB headroom.",
+    config: {
+      presetId: "queue-backlog",
+      seed: 777,
+      topology: {
+        lbMode: "l7",
+        appServers: 12,
+        cacheEnabled: true,
+        cacheNodes: 2,
+        cacheTtlSec: 300,
+        cacheBaseHitRate: 0.85,
+        hotKeySkew: 0.15,
+        primaryDbCapacityRps: 24_000,
+        dbConnPool: 400,
+        readReplicas: 1,
+        queueEnabled: true,
+        queueWorkers: 2,
+        rateLimiterEnabled: false,
+        rateLimitRps: 15_000,
+      },
+      workload: {
+        incomingRps: 10_000,
+        readRatio: 40,
+        spikeMultiplier: 2.0,
+        networkLatencyMs: 18,
+      },
+      faults: {
+        cacheKilled: false,
+        primaryDbKilled: false,
+        replicaKilled: false,
+        dbSlowdownMultiplier: 1,
+        retryStormEnabled: false,
+      },
+    },
+    slos: [
+      {
+        id: "avail",
+        label: "Availability ≥ 99.0%",
+        metric: "availabilityPct",
+        operator: ">=",
+        threshold: 99.0,
+        unit: "%",
+      },
+      {
+        id: "lag",
+        label: "Consumer Lag < 5.0s",
+        metric: "consumerLagSec",
+        operator: "<",
+        threshold: 5.0,
+        unit: "s",
+      },
+      {
+        id: "db",
+        label: "DB Load < 85%",
+        metric: "dbLoadPct",
+        operator: "<",
+        threshold: 85,
+        unit: "%",
+      },
+    ],
+  },
+
+  "multi-region-split-brain": {
+    id: "multi-region-split-brain",
+    title: "Postmortem Replay: Multi-Region Active-Active Split-Brain",
+    shortTitle: "Postmortem: Split-Brain",
+    category: "postmortem",
+    badge: "POSTMORTEM REPLAY",
+    incidentBrief:
+      "A cross-region WAN partition triggered active-active split-brain write conflicts (4× DB lock stalls), dropped a regional replica, and sparked cross-region retry amplification at 65ms WAN RTT.",
+    fixHint:
+      "Fence the split-brain (stop Retry Storm, clear 4× DB contention, restore the partitioned Replica), scale Read Replicas to 3 and Cache to 3 nodes (300s TTL), and buffer writes via Queue or step Primary DB to 12k RPS.",
+    config: {
+      presetId: "multi-region-split-brain",
+      seed: 512,
+      topology: {
+        lbMode: "l7",
+        appServers: 10,
+        cacheEnabled: true,
+        cacheNodes: 2,
+        cacheTtlSec: 30,
+        cacheBaseHitRate: 0.86,
+        hotKeySkew: 0.4,
+        primaryDbCapacityRps: 8000,
+        dbConnPool: 280,
+        readReplicas: 2,
+        queueEnabled: false,
+        queueWorkers: 4,
+        rateLimiterEnabled: false,
+        rateLimitRps: 20_000,
+      },
+      workload: {
+        incomingRps: 14_000,
+        readRatio: 82,
+        spikeMultiplier: 1.5,
+        networkLatencyMs: 65,
+      },
+      faults: {
+        cacheKilled: false,
+        primaryDbKilled: false,
+        replicaKilled: true,
+        dbSlowdownMultiplier: 4,
+        retryStormEnabled: true,
+      },
+    },
+    slos: [
+      {
+        id: "avail",
+        label: "Availability ≥ 99.0%",
+        metric: "availabilityPct",
+        operator: ">=",
+        threshold: 99.0,
+        unit: "%",
+      },
+      {
+        id: "p99",
+        label: "p99 Latency < 260ms",
+        metric: "p99Ms",
+        operator: "<",
+        threshold: 260,
+        unit: "ms",
+      },
+      {
+        id: "db",
+        label: "DB Load < 80%",
+        metric: "dbLoadPct",
+        operator: "<",
+        threshold: 80,
+        unit: "%",
+      },
+    ],
+  },
+
+  "raft-quorum-partition": {
+    id: "raft-quorum-partition",
+    title: "Postmortem Replay: Raft Quorum Loss & Leader Re-Election",
+    shortTitle: "Postmortem: Raft Quorum",
+    category: "postmortem",
+    badge: "POSTMORTEM REPLAY",
+    incidentBrief:
+      "A network partition isolated a Raft consensus follower, causing 4× quorum AppendEntries stalls while client retries hammer the stale leader and exhaust the 320-connection pool.",
+    fixHint:
+      "Stabilize the quorum (heal partition slowdown to 1×, stop Retry Storm, recover the follower), scale App Servers to 10+, and buffer writes with Queue (6+ workers) or engage Edge Rate Limiting to keep Conn Pool < 80%.",
+    config: {
+      presetId: "raft-quorum-partition",
+      seed: 606,
+      topology: {
+        lbMode: "l7",
+        appServers: 8,
+        cacheEnabled: true,
+        cacheNodes: 2,
+        cacheTtlSec: 120,
+        cacheBaseHitRate: 0.85,
+        hotKeySkew: 0.3,
+        primaryDbCapacityRps: 12_000,
+        dbConnPool: 320,
+        readReplicas: 1,
+        queueEnabled: false,
+        queueWorkers: 4,
+        rateLimiterEnabled: false,
+        rateLimitRps: 12_000,
+      },
+      workload: {
+        incomingRps: 10_000,
+        readRatio: 60,
+        spikeMultiplier: 1.5,
+        networkLatencyMs: 32,
+      },
+      faults: {
+        cacheKilled: false,
+        primaryDbKilled: false,
+        replicaKilled: true,
+        dbSlowdownMultiplier: 4,
+        retryStormEnabled: true,
+      },
+    },
+    slos: [
+      {
+        id: "avail",
+        label: "Availability ≥ 95.0%",
+        metric: "availabilityPct",
+        operator: ">=",
+        threshold: 95.0,
+        unit: "%",
+      },
+      {
+        id: "p99",
+        label: "p99 Latency < 240ms",
+        metric: "p99Ms",
+        operator: "<",
+        threshold: 240,
+        unit: "ms",
+      },
+      {
+        id: "conn",
+        label: "DB Conn Pool < 80%",
+        metric: "dbConnPoolPct",
+        operator: "<",
+        threshold: 80,
+        unit: "%",
+      },
+    ],
+  },
+};
+
+export const PRESET_LIST: SimPreset[] = [
+  SIM_PRESETS["api-20k"],
+  SIM_PRESETS["cache-stampede"],
+  SIM_PRESETS["retry-storm"],
+  SIM_PRESETS["queue-backlog"],
+  SIM_PRESETS["multi-region-split-brain"],
+  SIM_PRESETS["raft-quorum-partition"],
+];
+
+export function cloneSimConfig(config: SimConfig): SimConfig {
+  return {
+    presetId: config.presetId,
+    seed: config.seed,
+    topology: { ...config.topology },
+    workload: { ...config.workload },
+    faults: { ...config.faults },
+  };
+}
+
+export function getPreset(presetId: PresetId): SimPreset {
+  return SIM_PRESETS[presetId] ?? SIM_PRESETS["api-20k"];
+}

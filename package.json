@@ -1,0 +1,52 @@
+{
+  "name": "@sdesh/sim-engine",
+  "version": "0.1.0",
+  "description": "Deterministic, zero-dependency TypeScript distributed-systems queuing and chaos simulation engine powering sde.sh/playground.",
+  "license": "MIT",
+  "author": "sde.sh <engineering@sde.sh>",
+  "homepage": "https://sde.sh/playground",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sde-sh/sim-engine.git"
+  },
+  "bugs": {
+    "url": "https://github.com/sde-sh/sim-engine/issues"
+  },
+  "keywords": [
+    "system-design",
+    "distributed-systems",
+    "simulator",
+    "queuing-theory",
+    "chaos-engineering",
+    "sre",
+    "typescript",
+    "mulberry32"
+  ],
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "tsx --test test/*.test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.7",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3"
+  }
+}
