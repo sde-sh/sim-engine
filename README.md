@@ -2,6 +2,7 @@
 
 **Deterministic, zero-dependency distributed-systems queuing & chaos simulation engine** powering the live [sde.sh Distributed Systems Flight Simulator](https://sde.sh/playground).
 
+[![CI](https://github.com/sde-sh/sim-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/sde-sh/sim-engine/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 > **Try it live in your browser (no login required):**
